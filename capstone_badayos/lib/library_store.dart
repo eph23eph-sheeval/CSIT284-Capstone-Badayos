@@ -1,43 +1,29 @@
 import 'dart:async';
 
-import 'package:firebase_core/firebase_core.dart';
-import 'package:firebase_database/firebase_database.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
 
 import 'models/book.dart';
 import 'models/history_entry.dart';
 import 'sample_data.dart';
 
-Map<String, dynamic> _asMap(Object? value) =>
-    Map<String, dynamic>.from(value as Map);
-
-/// Talks to Firebase Realtime Database. Screens listen to this and rebuild.
+/// Talks to Cloud Firestore. Screens listen to this and rebuild.
 ///
-/// JSON structure:
+/// Structure:
 ///   books/{bookId}   -> title, author, genre, description, isBorrowed, dueDate
-///   history/{pushId} -> bookId, bookTitle, author, borrowedAt, dueDate, returnedAt
+///   history/{docId}  -> bookId, bookTitle, author, borrowedAt, dueDate, returnedAt
 class LibraryStore extends ChangeNotifier {
   static const int loanDays = 7;
 
-  /// Leave empty normally. Only if you get a "databaseURL" error, paste your
-  /// database URL from the Firebase console here (the link shown at the top of
-  /// the Realtime Database page, e.g. https://xxxx-default-rtdb.asia-southeast1.firebasedatabase.app).
-  static const String _databaseUrl = '';
-
-  final FirebaseDatabase _db = _databaseUrl.isEmpty
-      ? FirebaseDatabase.instance
-      : FirebaseDatabase.instanceFor(
-          app: Firebase.app(),
-          databaseURL: _databaseUrl,
-        );
+  final FirebaseFirestore _db = FirebaseFirestore.instance;
 
   List<Book> books = [];
   List<HistoryEntry> history = [];
   bool isLoading = true;
   String? error;
 
-  StreamSubscription<DatabaseEvent>? _booksSub;
-  StreamSubscription<DatabaseEvent>? _historySub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _booksSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _historySub;
   bool _seeding = false;
 
   LibraryStore() {
@@ -45,18 +31,16 @@ class LibraryStore extends ChangeNotifier {
   }
 
   void _listen() {
-    _booksSub = _db.ref('books').onValue.listen(
-      (event) {
-        final value = event.snapshot.value;
-        if (value == null) {
+    _booksSub = _db.collection('books').snapshots().listen(
+      (snapshot) {
+        if (snapshot.docs.isEmpty) {
           // First run: nothing in the database yet, so upload the book list.
-          _seedBooks();
+          if (!snapshot.metadata.isFromCache) _seedBooks();
           return;
         }
         try {
-          final map = value as Map;
-          books = map.entries
-              .map((e) => Book.fromMap(e.key.toString(), _asMap(e.value)))
+          books = snapshot.docs
+              .map((d) => Book.fromMap(d.id, d.data()))
               .toList()
             ..sort((a, b) => _numberOf(a).compareTo(_numberOf(b)));
           error = null;
@@ -73,22 +57,15 @@ class LibraryStore extends ChangeNotifier {
       },
     );
 
-    _historySub = _db.ref('history').onValue.listen(
-      (event) {
-        final value = event.snapshot.value;
-        if (value == null) {
-          history = [];
-        } else {
-          try {
-            final map = value as Map;
-            history = map.entries
-                .map((e) =>
-                    HistoryEntry.fromMap(e.key.toString(), _asMap(e.value)))
-                .toList()
-              ..sort((a, b) => b.borrowedAt.compareTo(a.borrowedAt));
-          } catch (e) {
-            error = 'Could not read history: $e';
-          }
+    _historySub = _db.collection('history').snapshots().listen(
+      (snapshot) {
+        try {
+          history = snapshot.docs
+              .map((d) => HistoryEntry.fromMap(d.id, d.data()))
+              .toList()
+            ..sort((a, b) => b.borrowedAt.compareTo(a.borrowedAt));
+        } catch (e) {
+          error = 'Could not read history: $e';
         }
         notifyListeners();
       },
@@ -107,10 +84,11 @@ class LibraryStore extends ChangeNotifier {
     if (_seeding) return;
     _seeding = true;
     try {
-      final data = {
-        for (final b in sampleBooks()) 'book_${b.id}': b.toMap(),
-      };
-      await _db.ref('books').set(data);
+      final batch = _db.batch();
+      for (final b in sampleBooks()) {
+        batch.set(_db.collection('books').doc('book_${b.id}'), b.toMap());
+      }
+      await batch.commit();
     } catch (e) {
       error = e.toString();
       isLoading = false;
@@ -145,42 +123,45 @@ class LibraryStore extends ChangeNotifier {
     final due = now.add(const Duration(days: loanDays));
     if (book.isBorrowed) return book.dueDate ?? due;
 
-    final historyKey = _db.ref('history').push().key!;
-    _save({
-      'books/${book.id}/isBorrowed': true,
-      'books/${book.id}/dueDate': due.millisecondsSinceEpoch,
-      'history/$historyKey': {
-        'bookId': book.id,
-        'bookTitle': book.title,
-        'author': book.author,
-        'borrowedAt': now.millisecondsSinceEpoch,
-        'dueDate': due.millisecondsSinceEpoch,
-      },
+    final batch = _db.batch();
+    batch.update(_db.collection('books').doc(book.id), {
+      'isBorrowed': true,
+      'dueDate': due.millisecondsSinceEpoch,
     });
+    batch.set(_db.collection('history').doc(), {
+      'bookId': book.id,
+      'bookTitle': book.title,
+      'author': book.author,
+      'borrowedAt': now.millisecondsSinceEpoch,
+      'dueDate': due.millisecondsSinceEpoch,
+    });
+    _commit(batch);
     return due;
   }
 
   void returnBook(Book book) {
     if (!book.isBorrowed) return;
 
-    final updates = <String, Object?>{
-      'books/${book.id}/isBorrowed': false,
-      'books/${book.id}/dueDate': null, // null deletes the field
-    };
+    final batch = _db.batch();
+    batch.update(_db.collection('books').doc(book.id), {
+      'isBorrowed': false,
+      'dueDate': FieldValue.delete(), // removes the field
+    });
     // Close the open history entry for this book.
     for (final entry in history) {
       if (entry.bookId == book.id && !entry.isReturned) {
-        updates['history/${entry.id}/returnedAt'] =
-            DateTime.now().millisecondsSinceEpoch;
+        batch.update(_db.collection('history').doc(entry.id), {
+          'returnedAt': DateTime.now().millisecondsSinceEpoch,
+        });
         break;
       }
     }
-    _save(updates);
+    _commit(batch);
   }
 
   // Not awaited on purpose: the UI updates instantly, then syncs to the server.
-  void _save(Map<String, Object?> updates) {
-    _db.ref().update(updates).catchError((Object e) {
+  void _commit(WriteBatch batch) {
+    batch.commit().catchError((Object e) {
       error = e.toString();
       notifyListeners();
     });

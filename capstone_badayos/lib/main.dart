@@ -7,13 +7,11 @@ import 'screens/history_screen.dart';
 
 
 const firebaseConfig = FirebaseOptions(
-  apiKey: 'AIzaSyCo6r6LXpl-FLKLXAtnsHt4ZqwHXopiO70',
-  appId: '1:945368418892:web:0945b2fbb2c2b75dd5c2e9',
-  messagingSenderId: '945368418892',
-  projectId: 'book-borrowing-tracker-badayos',
-  authDomain: 'book-borrowing-tracker-badayos.firebaseapp.com',
-  databaseURL:
-      'https://book-borrowing-tracker-badayos-default-rtdb.asia-southeast1.firebasedatabase.app',
+  apiKey: 'AIzaSyDHBbqaV14r75dOinjvvZymaEIbW3oQpHI',
+  appId: '1:91014525324:web:553bd4ac4b61872482a6a9',
+  messagingSenderId: '91014525324',
+  projectId: 'book-tracker-badayos',
+  authDomain: 'book-tracker-badayos.firebaseapp.com',
 );
 
 Future<void> main() async {
